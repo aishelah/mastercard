@@ -54,7 +54,16 @@ app.post<{ Body: Record<string, unknown> }>("/authorize", async (request, reply)
   // Refuse traffic that is not ours. This is what makes the isolation real
   // rather than a convention: a misrouted event is an error, not a silent
   // widening of what this institution can see.
-  if (event.institution_id && event.institution_id !== INSTITUTION) {
+    // 1. The field must exist and be a non-empty string.
+  if (typeof event.institution_id !== "string" || event.institution_id === "") {
+    return reply.status(400).send({
+      error: "missing institution_id",
+      expected: INSTITUTION,
+    });
+  }
+
+  // 2. It must be this instance's institution.
+  if (event.institution_id !== INSTITUTION) {
     return reply.status(400).send({
       error: "wrong institution",
       expected: INSTITUTION,
