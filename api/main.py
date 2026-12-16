@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import threading
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -56,6 +57,16 @@ class ServiceState:
         self.communities: list = []
         self.ring_of_identity: dict[str, str] = {}
         self.onboarding_score: dict[str, float] = {}
+        #: Every application seen: the scenario at startup plus anything posted
+        #: to ``/score/onboarding``. Onboarding features are population counts
+        #: (shared devices, near-duplicate tags, handle rarity), so a new
+        #: application has to be featurised against this, not on its own.
+        self.onboarding_book: list[OnboardingEvent] = []
+        #: identity_id -> position in ``onboarding_book``, for replace-or-append.
+        self._book_index: dict[str, int] = {}
+        #: Sync endpoints run in a threadpool: guards the book against a
+        #: concurrent append while another request is building over it.
+        self.onboarding_lock = threading.Lock()
         #: Scores raised by retro-propagation, keyed by identity.
         self.propagated: dict = {}
         #: Recent decisions, so ``/explain`` can answer for an event the
@@ -82,11 +93,11 @@ class ServiceState:
                 setattr(self, f"{name}_model", TrainedModel.load(path))
 
         self.store = StreamFeatureStore()
-        self._prefill_onboarding_scores()
+        self._load_onboarding()
         self.ready = True
 
-    def _prefill_onboarding_scores(self) -> None:
-        """Score every applicant in the scenario once, at startup.
+    def _load_onboarding(self) -> None:
+        """Load the applicant book and score every applicant once, at startup.
 
         ``/score/auth`` reads ``onboarding_score`` to lift the behavioural score
         via ``fuse_forward``. Nothing else fills it for the existing book, so
@@ -98,13 +109,13 @@ class ServiceState:
         handle-rarity counts are population statistics, and a builder over a
         single event would make them all trivial -- inputs the model never saw
         in training. Off the auth path, so the batch cost is paid once here.
+
+        Any failure leaves the book and the scores empty (lift = 0) rather than
+        failing startup.
         """
-        if self.onboarding_model is None:
-            log.warning("onboarding model not loaded; onboarding scores left empty (lift = 0)")
-            return
         if not (self.data_dir / "onboarding_events.jsonl").exists():
             log.warning(
-                "no onboarding_events.jsonl in %s; onboarding scores left empty (lift = 0)",
+                "no onboarding_events.jsonl in %s; onboarding book and scores left empty",
                 self.data_dir,
             )
             return
@@ -113,16 +124,29 @@ class ServiceState:
         from detect.features.onboarding import OnboardingFeatureBuilder
 
         t0 = time.perf_counter()
-        ds = ingest.load(self.data_dir, view=ViewScope.NETWORK)
-        events = ds.onboarding
-        if not events:
+        try:
+            events = ingest.load(self.data_dir, view=ViewScope.NETWORK).onboarding
+        except Exception:  # noqa: BLE001 -- degrade to no lift, never block startup
+            log.warning(
+                "could not load onboarding events from %s; book and scores left empty",
+                self.data_dir,
+                exc_info=True,
+            )
+            return
+        for ev in events:
+            self.upsert_onboarding(ev)
+
+        if self.onboarding_model is None:
+            log.warning("onboarding model not loaded; onboarding scores left empty (lift = 0)")
+            return
+        if not self.onboarding_book:
             log.warning("no onboarding events in %s; onboarding scores left empty", self.data_dir)
             return
 
-        builder = OnboardingFeatureBuilder(events)
-        rows = [builder.row(ev) for ev in events]
+        builder = OnboardingFeatureBuilder(self.onboarding_book)
+        rows = [builder.row(ev) for ev in self.onboarding_book]
         scores = self.onboarding_model.predict(rows)
-        for ev, score in zip(events, scores):
+        for ev, score in zip(self.onboarding_book, scores):
             self.onboarding_score[ev.identity_id] = float(score)
 
         log.info(
@@ -130,6 +154,20 @@ class ServiceState:
             len(self.onboarding_score),
             time.perf_counter() - t0,
         )
+
+    def upsert_onboarding(self, event: OnboardingEvent) -> None:
+        """Add an application to the book, replacing any earlier one for its identity.
+
+        One entry per identity, as in the scenario: a resubmitted application
+        must not count twice towards its own shared-device total. Callers
+        outside startup must hold ``onboarding_lock``.
+        """
+        pos = self._book_index.get(event.identity_id)
+        if pos is None:
+            self._book_index[event.identity_id] = len(self.onboarding_book)
+            self.onboarding_book.append(event)
+        else:
+            self.onboarding_book[pos] = event
 
     def record_decision(self, response) -> None:
         self.decisions[response.event_id] = response
@@ -250,16 +288,28 @@ def score_onboarding(event: OnboardingEvent, view: ViewScope = ViewScope.NETWORK
 
     from detect.features.onboarding import OnboardingFeatureBuilder
 
-    builder = OnboardingFeatureBuilder([event])
-    score = float(state.onboarding_model.predict([builder.row(event)])[0])
-    state.onboarding_score[event.identity_id] = score
+    # Featurise against the whole book, not a cohort of one: shared-device,
+    # tag-neighbour and handle-rarity counts only mean something relative to
+    # everyone else, and a ring applicant scored alone looks clean. Predict and
+    # store under the lock too, so two requests for one identity cannot land
+    # their scores in the opposite order to their book updates.
+    # TODO(latency): the rebuild is O(n^2) in near_duplicate_tag_links
+    # (~4.3s on the sloppy book); see the incremental-builder proposal.
+    with state.onboarding_lock:
+        state.upsert_onboarding(event)
+        builder = OnboardingFeatureBuilder(state.onboarding_book)
+        score = float(state.onboarding_model.predict([builder.row(event)])[0])
+        state.onboarding_score[event.identity_id] = score
 
     ms = (time.perf_counter() - t0) * 1000.0
     resp = state.engine.decide(
         event_id=event.event_id,
         score=score,
         features={},
-        onboarding_score=score,
+        # The score already IS the onboarding evidence. Passing it again here
+        # would tighten the thresholds that same score is compared against --
+        # counting it twice. Onboarding tightening is for behavioural scores.
+        onboarding_score=0.0,
         ring_id=state.ring_of_identity.get(event.identity_id),
         view=view,
         latency_ms=ms,
