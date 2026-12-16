@@ -482,6 +482,123 @@ def test_scorer_serves_a_decision_for_a_real_event():
     assert np.unique(scores).size > 2, "serving path is not scoring continuously"
 
 
+def onboarding_model():
+    """The tiny scenario has too few labelled applications for the usual minimum.
+
+    Lowered only here: these tests are about the serving seam, not model quality.
+    """
+    if "onb" not in _cache:
+        import detect.models.train as train
+
+        ds = dataset()
+        saved = train.MIN_POSITIVES_ONBOARDING
+        train.MIN_POSITIVES_ONBOARDING = 3
+        try:
+            _cache["onb"] = train.train_onboarding(
+                ds.onboarding, ds.auth, ds.labels, ds.ground_truth
+            )
+        finally:
+            train.MIN_POSITIVES_ONBOARDING = saved
+    return _cache["onb"]
+
+
+def loaded_service():
+    """A ``ServiceState`` through the real ``load()``: models unpickled from disk."""
+    import api.main as api
+
+    with tempfile.TemporaryDirectory() as tmp:
+        behaviour_model().save(Path(tmp))
+        onboarding_model().save(Path(tmp))
+        saved_dir = api.MODEL_DIR
+        api.MODEL_DIR = Path(tmp)
+        try:
+            svc = api.ServiceState()
+            svc.data_dir = DATA
+            svc.load()
+        finally:
+            api.MODEL_DIR = saved_dir
+    return svc
+
+
+def test_startup_scores_every_onboarding_identity():
+    """The bug: nothing filled ``onboarding_score``, so every lookup was 0.0."""
+    svc = loaded_service()
+    ds = dataset()
+
+    assert svc.onboarding_model is not None
+    assert len(svc.onboarding_score) == len(ds.onboarding)
+    assert set(svc.onboarding_score) == {e.identity_id for e in ds.onboarding}
+    values = np.array(list(svc.onboarding_score.values()))
+    assert values.min() >= 0.0 and values.max() <= 1.0
+    # No check that scores vary: on tiny the onboarding model has too few rows
+    # to split and predicts the base rate for everyone. The feature-side
+    # property is locked in by the next test instead.
+
+
+def test_population_features_need_one_shared_builder():
+    """Why startup scores the book through ONE builder, as training does.
+
+    Shared-device and tag-neighbour counts are population statistics. A
+    builder per event sees a population of one, so every count is trivial --
+    inputs the model never saw in training.
+    """
+    from detect.features.onboarding import OnboardingFeatureBuilder
+
+    events = dataset().onboarding
+    shared = OnboardingFeatureBuilder(events)
+    keys = ("shared_device_id_count", "shared_address_token_count")
+
+    assert any(shared.row(ev)[k] > 1 for ev in events for k in keys)
+    assert all(OnboardingFeatureBuilder([ev]).row(ev)[k] == 1 for ev in events for k in keys)
+
+
+def test_startup_without_onboarding_model_leaves_scores_empty():
+    """No model must degrade to the old behaviour, not crash startup."""
+    import api.main as api
+
+    with tempfile.TemporaryDirectory() as tmp:
+        behaviour_model().save(Path(tmp))
+        saved_dir = api.MODEL_DIR
+        api.MODEL_DIR = Path(tmp)
+        try:
+            svc = api.ServiceState()
+            svc.data_dir = DATA
+            svc.load()
+        finally:
+            api.MODEL_DIR = saved_dir
+    assert svc.ready and svc.onboarding_score == {}
+
+
+def test_auth_scoring_is_lifted_by_onboarding_and_bands_are_unchanged():
+    """Fused >= behaviour-only, and onboarding never moves the band thresholds."""
+    import api.main as api
+    from detect.features.stream import StreamFeatureStore
+
+    svc = loaded_service()
+    shadow = StreamFeatureStore()
+    base = svc.engine.effective_thresholds(0.0)
+
+    saved_state = api.state
+    api.state = svc
+    lifted = 0
+    try:
+        for ev in sorted(dataset().auth, key=lambda e: e.ts)[:400]:
+            behaviour_only = float(svc.behaviour_model.predict([shadow.features(ev)])[0])
+            shadow.update(ev)
+            resp = api.score_auth(ev)
+
+            onb = svc.onboarding_score.get(ev.identity_id, 0.0)
+            assert resp.score >= behaviour_only - 1e-12
+            assert svc.engine.effective_thresholds(onb) == base
+            assert resp.band == base.band(resp.score)
+            if onb > 0 and resp.score > behaviour_only:
+                lifted += 1
+    finally:
+        api.state = saved_state
+
+    assert lifted, "onboarding lifted no auth score at all -- the lookup is still empty"
+
+
 # --------------------------------------------------------------------------
 
 

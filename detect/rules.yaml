@@ -13,7 +13,7 @@ thresholds:
 
 # How much a poor onboarding score tightens behavioural thresholds.
 # 0.25 means a maximally-suspicious onboarding lowers every band by 25%.
-onboarding_tightening: 0.25
+onboarding_tightening: 0.0
 
 triggers:
   high_decline_ratio:

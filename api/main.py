@@ -19,6 +19,7 @@ runs once per confirmation, not once per authorisation.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from contextlib import asynccontextmanager
@@ -34,6 +35,11 @@ from detect.decision import DecisionEngine, honeypot_response
 
 DATA_DIR = Path(os.environ.get("FRAUD_DATA", "data/sloppy"))
 MODEL_DIR = Path(os.environ.get("FRAUD_MODELS", "models")) / DATA_DIR.name
+
+# uvicorn configures this logger (despite the name, it is its general-purpose
+# one) at INFO with a handler; a module logger would be silently dropped under a
+# plain ``uvicorn api.main:app``.
+log = logging.getLogger("uvicorn.error")
 
 
 class ServiceState:
@@ -76,7 +82,54 @@ class ServiceState:
                 setattr(self, f"{name}_model", TrainedModel.load(path))
 
         self.store = StreamFeatureStore()
+        self._prefill_onboarding_scores()
         self.ready = True
+
+    def _prefill_onboarding_scores(self) -> None:
+        """Score every applicant in the scenario once, at startup.
+
+        ``/score/auth`` reads ``onboarding_score`` to lift the behavioural score
+        via ``fuse_forward``. Nothing else fills it for the existing book, so
+        without this every lookup is 0.0 and onboarding never reaches the fused
+        score.
+
+        Features come from ONE builder over the whole population, exactly as
+        ``train_onboarding`` does: the shared-device, tag-neighbour and
+        handle-rarity counts are population statistics, and a builder over a
+        single event would make them all trivial -- inputs the model never saw
+        in training. Off the auth path, so the batch cost is paid once here.
+        """
+        if self.onboarding_model is None:
+            log.warning("onboarding model not loaded; onboarding scores left empty (lift = 0)")
+            return
+        if not (self.data_dir / "onboarding_events.jsonl").exists():
+            log.warning(
+                "no onboarding_events.jsonl in %s; onboarding scores left empty (lift = 0)",
+                self.data_dir,
+            )
+            return
+
+        from detect import ingest
+        from detect.features.onboarding import OnboardingFeatureBuilder
+
+        t0 = time.perf_counter()
+        ds = ingest.load(self.data_dir, view=ViewScope.NETWORK)
+        events = ds.onboarding
+        if not events:
+            log.warning("no onboarding events in %s; onboarding scores left empty", self.data_dir)
+            return
+
+        builder = OnboardingFeatureBuilder(events)
+        rows = [builder.row(ev) for ev in events]
+        scores = self.onboarding_model.predict(rows)
+        for ev, score in zip(events, scores):
+            self.onboarding_score[ev.identity_id] = float(score)
+
+        log.info(
+            "onboarding scores: %d identities scored in %.2fs",
+            len(self.onboarding_score),
+            time.perf_counter() - t0,
+        )
 
     def record_decision(self, response) -> None:
         self.decisions[response.event_id] = response
