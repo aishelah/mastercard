@@ -67,6 +67,9 @@ class ServiceState:
         #: Sync endpoints run in a threadpool: guards the book against a
         #: concurrent append while another request is building over it.
         self.onboarding_lock = threading.Lock()
+        #: Population statistics over the book, updated per application by
+        #: ``add()`` rather than rebuilt (a rebuild is ~4s on the sloppy book).
+        self.onboarding_builder = None
         #: Scores raised by retro-propagation, keyed by identity.
         self.propagated: dict = {}
         #: Recent decisions, so ``/explain`` can answer for an event the
@@ -148,6 +151,10 @@ class ServiceState:
         scores = self.onboarding_model.predict(rows)
         for ev, score in zip(self.onboarding_book, scores):
             self.onboarding_score[ev.identity_id] = float(score)
+        # Keep it for /score/onboarding, with its lookup tables built now so
+        # the first request does not pay for them.
+        builder.prepare_updates()
+        self.onboarding_builder = builder
 
         log.info(
             "onboarding scores: %d identities scored in %.2fs",
@@ -290,14 +297,19 @@ def score_onboarding(event: OnboardingEvent, view: ViewScope = ViewScope.NETWORK
 
     # Featurise against the whole book, not a cohort of one: shared-device,
     # tag-neighbour and handle-rarity counts only mean something relative to
-    # everyone else, and a ring applicant scored alone looks clean. Predict and
-    # store under the lock too, so two requests for one identity cannot land
-    # their scores in the opposite order to their book updates.
-    # TODO(latency): the rebuild is O(n^2) in near_duplicate_tag_links
-    # (~4.3s on the sloppy book); see the incremental-builder proposal.
+    # everyone else, and a ring applicant scored alone looks clean. The builder
+    # is updated for this one application, not rebuilt. Predict and store
+    # under the lock too, so two requests for one identity cannot land their
+    # scores in the opposite order to their book updates.
     with state.onboarding_lock:
         state.upsert_onboarding(event)
-        builder = OnboardingFeatureBuilder(state.onboarding_book)
+        if state.onboarding_builder is None:
+            # Startup built none (no book or no model then); the book already
+            # holds this event, so a one-off build covers it.
+            state.onboarding_builder = OnboardingFeatureBuilder(state.onboarding_book)
+        else:
+            state.onboarding_builder.add(event)
+        builder = state.onboarding_builder
         score = float(state.onboarding_model.predict([builder.row(event)])[0])
         state.onboarding_score[event.identity_id] = score
 

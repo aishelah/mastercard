@@ -698,6 +698,8 @@ def test_onboarding_endpoint_sees_the_ring_an_applicant_joins():
 
     score_alone = float(model.predict([alone])[0])
     assert resp.score > score_alone, "the ring did not reach the onboarding score"
+    # The endpoint updates a cached builder; it must score as a rebuild would.
+    assert resp.score == float(model.predict([in_book])[0])
     assert svc.onboarding_score[second.identity_id] == resp.score
 
 
@@ -740,6 +742,69 @@ def test_onboarding_decision_uses_the_untightened_rules_thresholds():
     assert seen and all(v == 0.0 for v in seen), "onboarding passed into decide() twice"
     for resp in responses:
         assert resp.band == rules.band(resp.score)
+
+
+def _assert_rows_match_a_rebuild(builder) -> None:
+    from detect.features.onboarding import OnboardingFeatureBuilder
+
+    full = OnboardingFeatureBuilder(builder.events)
+    differ = [e.identity_id for e in builder.events if builder.row(e) != full.row(e)]
+    assert not differ, f"incremental rows differ from a rebuild for {differ[:5]}"
+
+
+def test_incremental_builder_matches_a_full_rebuild():
+    """``add()`` must give exactly the rows a one-pass build gives.
+
+    Serving updates the builder per application; training builds it in one
+    pass. If the two drift, the model is scored on features it never saw.
+    """
+    from detect.features.onboarding import OnboardingFeatureBuilder
+
+    events = dataset().onboarding
+    half = len(events) // 2
+
+    builder = OnboardingFeatureBuilder(events[:half])
+    for i, ev in enumerate(events[half:]):
+        builder.add(ev)
+        if i % 10 == 0:
+            _assert_rows_match_a_rebuild(builder)
+    _assert_rows_match_a_rebuild(builder)
+
+    from_empty = OnboardingFeatureBuilder([])
+    for ev in events:
+        from_empty.add(ev)
+    _assert_rows_match_a_rebuild(from_empty)
+
+
+def test_incremental_builder_handles_resubmissions():
+    """A resubmission must undo the old application's counts and tag links."""
+    from detect.features.onboarding import OnboardingFeatureBuilder
+
+    events = dataset().onboarding
+    truth = {t.identity_id: t for t in dataset().ground_truth}
+    ring = [e for e in events if truth[e.identity_id].ring_id]
+    legit = [e for e in events if not truth[e.identity_id].ring_id]
+
+    builder = OnboardingFeatureBuilder(events)
+    resubmissions = [
+        # A legitimate applicant reappears on a ring device, face and name.
+        legit[0].model_copy(
+            update={"device_id": ring[0].device_id, "face_tag": ring[0].face_tag,
+                    "name_token": "nm_test_moved"}
+        ),
+        # A ring member reappears with someone else's tags on a new device.
+        ring[1].model_copy(
+            update={"device_id": "dev_test_new", "face_tag": legit[5].face_tag,
+                    "doc_template_tag": legit[5].doc_template_tag,
+                    "identity_hypervector": legit[5].identity_hypervector}
+        ),
+        ring[2],  # unchanged
+        legit[0],  # back to how it started
+    ]
+    for ev in resubmissions:
+        builder.add(ev)
+        _assert_rows_match_a_rebuild(builder)
+    assert len(builder.events) == len(events)
 
 
 # --------------------------------------------------------------------------
