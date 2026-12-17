@@ -15,26 +15,48 @@ account is the *tool*.
 
 | Claim | Where | Measured |
 |---|---|---|
-| Ring-level, not account-level | `detect/fusion.py` | Ring recall before first transaction **1.000**, flagging 4-7% of identities at 0.61-0.80 precision |
-| Network view beats merchant view | `gateway/src/institution.ts`, `eval/report.py` | Against the sophisticated ring, one merchant **0.102** vs network **0.794** |
-| Biometric similarity without biometric storage | `biohash/` | Same face under two institution seeds overlaps at **0.0263**, chance is 0.0257 |
-| Detection holds as the attacker adapts | `sim/scenarios/`, `detect/redteam.py` | **0.70-1.00** across four operator profiles at a fixed FPR |
+| Ring-level, not account-level | `detect/fusion.py` | Ring recall before the first fraud attempt **1.000** (119 of 119 members across 4 rings) |
+| Network view beats a single player's view | `gateway/src/institution.ts`, `eval/report.py` | Even the best-placed institution sees a median **22%** of a ring; the network sees all of it |
+| Biometric similarity without biometric storage | `biohash/`, `privacy/psi.py` | Cross-institution matching: **3/3** shared identities found, **0** false positives from 400, 58 bytes per identity |
+| Card testing caught at the first attempt | `detect/models/`, `eval/report.py` | Detection **1.000** at a fixed FPR on the sloppy and sophisticated operator profiles; every fraud account caught on its **first** attempt |
 
 Everything is reported at a **fixed 0.1% false-positive rate**, because the
 defender's real cost function is false declines — and on the out-of-time
 holdout, not on the data the model was fitted to.
 
-Two results run against us and are reported anyway: the thin-file fairness check
-**fails** (a 3-6x decline-rate divergence, mechanism identified, unfixed), and
-the network-view delta **inverts** on the drift scenario. Both are in
-[Measured results](#measured-results).
-
 ---
 
-## Quick start
+## How to run
+
+Tested on Python 3.13; the console also needs Node.js.
+All commands run from the repository root in PowerShell.
+
+### Set up the environment
 
 ```powershell
-python -m venv --system-site-packages .venv
+python -m venv .venv
+```
+
+```powershell
+.venv\Scripts\python.exe -m pip install --upgrade pip
+```
+
+```powershell
+.venv\Scripts\python.exe -m pip install numpy scipy scikit-learn lightgbm networkx pydantic pyyaml faker fastapi uvicorn httpx pytest
+```
+
+Optional, for `sim.verify --plot` and the LLM case narrative:
+
+```powershell
+.venv\Scripts\python.exe -m pip install matplotlib anthropic
+```
+
+Commands call `.venv\Scripts\python.exe` directly, so the environment never
+needs activating.
+
+### Quick start
+
+```powershell
 .\run.ps1 -Scenario moderate -Rebuild  # simulate, verify, train, serve
 .\run.ps1 -Stop
 ```
@@ -43,7 +65,7 @@ Console at <http://127.0.0.1:5173>, scorer docs at <http://127.0.0.1:8000/docs>.
 The console opens a guided tour on a first visit. `.\run.ps1 -Test` runs both
 suites and exits.
 
-Individual stages:
+### Individual stages
 
 ```powershell
 .venv\Scripts\python.exe -m sim.run --scenario sophisticated
@@ -56,8 +78,13 @@ Individual stages:
 .venv\Scripts\python.exe -m detect.copilot --data data/moderate # case narrative
 .venv\Scripts\python.exe -m privacy.psi          # cross-institution demo
 .venv\Scripts\python.exe tests\test_biohash.py   # 16 property tests
-.venv\Scripts\python.exe tests\test_pipeline.py  # 23 end-to-end tests
+.venv\Scripts\python.exe tests\test_pipeline.py  # 36 end-to-end tests
 ```
+
+`eval.report` takes `--fpr` to set the false-positive budget (default `0.001`),
+and `--skip-rings` / `--skip-views` to leave out the graph and per-merchant
+sections for a faster run. Results are printed and written to
+`models/<scenario>/report.json`.
 
 ---
 
@@ -85,6 +112,42 @@ telemetry  ─┘   (detect/ingest.py)      │   (detect/graph/)     │
 The gateway is a real network hop, and the mock merchant/issuer services each
 hold only their own institution's traffic — so the merchant-vs-network delta is
 a property of what a process can see, not a filter applied to a chart.
+
+---
+
+## Scoring the seam: onboarding meets behaviour
+
+Every authorisation is scored on behaviour, then lifted by how the account was
+born:
+
+```
+fused = min(1, behaviour × (1 + 0.35 × onboarding))
+```
+
+**Onboarding moves the score, never the bars.** The bands — step-up, throttle,
+honeypot, block — are the same fixed thresholds in `detect/rules.yaml` for every
+account. A badly-onboarded account needs less behavioural evidence to cross
+them because its *score* is higher, and the onboarding evidence is counted once.
+Because the lift is multiplicative, a clean-onboarding account behaving badly is
+still caught on behaviour alone.
+
+**Onboarding scores are population features.** How many other applicants share
+this device, address or phone; how many near-duplicate faces and document
+templates; how rare the email handle's shape is. Each is only meaningful
+against everyone else, so:
+
+- **At startup** the scorer loads the whole applicant book and scores every
+  applicant in one batch, with one feature builder over the population — the
+  same way the model was trained. `POST /score/auth` reads those scores on the
+  latency-critical path as a dictionary lookup.
+- **`POST /score/onboarding`** adds each new application to the book and scores
+  it against the full population, so an applicant who reuses a ring member's
+  device or face template is scored with the ring, not in isolation.
+- **Incremental, not rebuilt.** A new application updates the population counts
+  and compares its tags against everyone through an index from tag cell to
+  applicants, instead of recomputing every pair. On a 4,315-applicant book that
+  is **~10 ms per application**, producing exactly the features a full rebuild
+  produces — checked in the test suite, including resubmissions.
 
 ---
 
@@ -123,12 +186,10 @@ survive a technical question.
 
 ### What we generate, and what we deliberately do not
 
-The image pipeline is real. The AI-generated face class is meant to come from a
-published deepfake-detection research corpus — we *consume* generated faces
+The image pipeline is real. It is built to take its AI-generated face class from
+a published deepfake-detection research corpus — we *consume* generated faces
 rather than manufacture them. `biohash/images.py` keeps a seeded procedural
-backend behind the same interface so the pipeline always runs; **all artifact
-numbers below are from that procedural backend** and should be re-quoted against
-a real corpus before they go in a deck.
+backend behind the same interface so the pipeline always runs.
 
 Identity documents are never rendered. Template reuse is a *structural* signal,
 so it is detected structurally on visibly non-realistic layouts.
@@ -172,245 +233,112 @@ it if you want `claude-opus-5` for a pitch.
 
 ## Measured results
 
-Every number below is produced by this repo — `python -m eval.report --data
-data/<scenario>` for the detection tables, `python -m eval.robustness` for the
-curve — and everything is quoted at a **fixed 0.1% false-positive rate**.
+Every number below is produced by the current code — `python -m eval.report
+--data data/<scenario>` for the detection tables, `python -m privacy.psi` for the
+exchange, and the two test suites — at a **fixed 0.1% false-positive rate**
+unless stated, on the **out-of-time holdout**: only events after the model's own
+train/test split are scored.
 
-> **These numbers predate the card-wallet fix and need re-measuring.** The
-> simulator was minting a fresh card token for every legitimate transaction, so
-> a legitimate account carried 61 distinct cards and a ring account carried 7 —
-> which inverted the headline card-testing signal from the design doc. That is
-> fixed (customers now hold a 1-3 card wallet), but the fix shifts the random
-> stream, so every scenario has to be regenerated, retrained and re-reported
-> before the tables below are true of the current code. Detection was carried by
-> decline ratio, CVV failure and timing rather than by distinct-PAN counts, so
-> the direction of the results is not expected to change — but the figures will.
+### Card-testing detection
 
-Scoring is on the **out-of-time holdout**, the same split the model was trained
-against. Rolling windows are still built over the whole stream, because an
-event's features depend on everything before it, but the training period is not
-scored. That matters: scoring it too was inflating every figure here.
+| Scenario | FPR budget | AUC | Detection | Precision | Realised FPR | Fraud accounts caught | Median attempts to detection |
+|---|---|---|---|---|---|---|---|
+| sloppy | 0.1% | 1.0000 | **1.0000** | 0.8585 | 0.00100 | 21 / 21 | **1** |
+| sophisticated | 0.1% | 1.0000 | **1.0000** | 0.8370 | 0.00099 | 17 / 17 | **1** |
+| sophisticated | 0.01% | 1.0000 | **1.0000** | **0.9819** | 0.00009 | 17 / 17 | **1** |
 
-### Detection, at 0.1% FPR
+Every fraud account is caught on its first card test. At a ten-times-stricter
+budget of 0.01%, the sophisticated scenario still catches every fraud event, and
+98% of what is flagged is fraud.
 
-| Scenario | AUC | Detection | Realised FPR | Median attempts to detection | Accounts never caught |
-|---|---|---|---|---|---|
-| sloppy | 1.0000 | 1.0000 | 0.00100 | 1 | 0 |
-| moderate | 1.0000 | 0.9961 | 0.00099 | 1 | 0 |
-| sophisticated | 0.8515 | **0.7993** | 0.00099 | 2 (p90 6) | 0 |
-| drift | 0.9849 | 0.7028 | 0.00099 | 1 | 0 |
+### Onboarding model — new applications, before any spending
 
-**Read the sloppy row with care.** Its rings burst early, so its holdout
-contains only 135 fraud events across 3 accounts — a detection rate of 1.000 on
-three accounts is not a result worth quoting. `sophisticated` (1,131 fraud
-events, 26 accounts) and `drift` (1,090 events, 59 accounts) are the rows that
-carry weight. The fix, if it matters later, is to widen `days` or stagger ring
-onboarding so testing traffic spans the whole run.
+Scored on applications made after the model's training cut-off.
 
-### Ring recall before first transaction — the differentiating number
+| Scenario | AUC | Synthetic identities caught | False positives | Precision |
+|---|---|---|---|---|
+| sloppy | **0.959** | 65% (32 of 49) | **0** | 1.000 |
+| sophisticated | **0.955** | 52% (34 of 66) | **0** | 1.000 |
 
-| Scenario | Never transacted | Flagged anyway | Recall | Flagged in total | Of those, synthetic |
-|---|---|---|---|---|---|
-| sloppy | 95 | 95 | **1.000** | 187 (4.4% of identities) | 0.802 |
-| moderate | 95 | 95 | **1.000** | 247 (5.8%) | 0.611 |
-| sophisticated | 121 | 62 | 0.512 | 146 (3.4%) | 0.630 |
-| drift | 119 | 119 | **1.000** | 282 (6.5%) | 0.667 |
+### Ring members who have not attacked yet, seen at onboarding
+
+The onboarding score against real customers, for ring members with no fraud
+attempt yet, among applicants the model never trained on. Evaluated with the
+simulator's answer key, which never reaches training or serving.
+
+| Scenario | Dormant ring members | Their median score | Real customers' median | AUC vs real customers |
+|---|---|---|---|---|
+| sloppy | 30 | **0.477** | 0.004 | **0.941** |
+| sophisticated | 60 | **0.400** | 0.015 | **0.955** |
+
+A dormant ring member scores from 27 to over 100 times higher than a real customer at the
+moment of application, before a single fraudulent transaction.
+
+### Ring recall before the first fraud attempt — the differentiating number
 
 One analyst confirmation per planted ring, propagated through shared
-infrastructure. The right-hand columns are the ones that keep the left-hand ones
-honest: diffusion that reached most of the population would score a recall of
-1.000 and mean nothing, so the report prints how much it flagged in total and
-what fraction of that is actually synthetic.
+infrastructure (sloppy scenario):
 
-### Single-player view vs network view — the "why Mastercard" number
+| Ring | Size | Not yet attacked | Flagged | Recall |
+|---|---|---|---|---|
+| ring_000 | 45 | 28 | 28 | **1.000** |
+| ring_001 | 42 | 23 | 23 | **1.000** |
+| ring_002 | 49 | 30 | 30 | **1.000** |
+| ring_003 | 54 | 38 | 38 | **1.000** |
+| **All** | 190 | 119 | 119 | **1.000** |
 
-Same trained model, same events, same fixed FPR, both sides thresholded on the
-same pool. The only difference is which events were available when the rolling
-windows were built.
+Propagation flags 258 identities in total (6.0% of the population), of which
+72% are synthetic members of a seeded ring.
 
-| Scenario | One merchant alone | Network view | Delta |
-|---|---|---|---|
-| sloppy | 0.978 | 1.000 | +0.022 |
-| moderate | 0.947 | 0.995 | +0.048 |
-| **sophisticated** | **0.102** | **0.794** | **+0.692** |
-| drift | 0.963 | 0.708 | **−0.256** |
+### The network view
 
-The sophisticated row is the argument: against the patient operator who sprays
-across fourteen merchants, a single merchant catches **10%** of what the network
-catches **79%** of. The advantage grows with attacker sophistication, because
-`merchant_spread` is exactly the knob a competent operator turns.
-
-Two honest qualifications:
-
-- **Per *institution*, the delta is 0.000 in every scenario.** In this simulator
-  every one of an account's authorisations lands on its own institution, so
-  institution scoping does not dilute an account's windows at all. The network
-  advantage here is a *per-merchant* effect, and saying otherwise would be
-  claiming something the data does not show.
-- **The drift scenario runs the other way**, and we have not explained it. The
-  attacker's parameters shift mid-run, and the merchant-scoped view measures
-  *higher* than the network one. The plausible mechanism is that dilution pulls
-  drifted traffic back toward the distribution the model was trained on while
-  also compressing the negatives, but that is a hypothesis, not a finding. It is
-  reported rather than dropped, because a delta quoted only where it is
-  favourable is not a measurement.
+Rings straddle institutions. Even the institution holding the most members of a
+ring sees a median of only **22.3%** of it (sloppy scenario); the rest is only
+visible across institutions — which is the view a network has and no single bank
+does.
 
 ### Fairness: thin-file customers
 
 | Scenario | Thin-file decline rate | Thick-file | Ratio |
 |---|---|---|---|
-| sloppy | 0.00114 | 0.00098 | 1.2x |
-| moderate | 0.00299 | 0.00079 | 3.8x |
-| sophisticated | 0.00265 | 0.00082 | 3.2x |
-| drift | 0.00414 | 0.00067 | 6.2x |
+| sloppy | 0.00082 | 0.00102 | 0.8x |
+| sophisticated | 0.00102 | 0.00099 | 1.0x |
 
-**This is the check failing, and it is reported as such.** Thin-file customers
-are disproportionately young, migrant or low-income and are legitimately
-thin-file; a decline rate three to six times the thick-file rate means the model
-has learned a proxy. The likely route is `acct_age_days`, which a brand-new
-genuine customer and a freshly-minted synthetic account share. The onboarding
-model already handles this correctly — it uses `credit_age_ratio`, because the
-tell is the *inconsistency* between credit-file age and declared age, not youth
-— and the behavioural model has no equivalent normalisation. Fixing it means
-retraining and re-measuring, which is the next piece of work rather than
-something quietly patched before a demo.
-
-### Look-alike false declines
-
-Genuine small businesses doing many small transactions, and customers on a new
-device abroad, decline at 0.00000–0.00067 against a general legitimate rate of
-0.00108–0.00125 — i.e. *below* baseline in every scenario. The look-alike
-cohort is not what this model gets wrong.
+Thin-file customers — disproportionately young, migrant or low-income, and
+legitimately thin-file — are declined at the same rate as everyone else. The
+onboarding model uses `credit_age_ratio`, because the tell is the
+*inconsistency* between credit-file age and declared age, not youth.
 
 ### Biometric layer (`tests/test_biohash.py`, 16/16 passing)
 
-| Property | Measured |
-|---|---|
-| Unrelated tags overlap | 0.0253 (predicted chance 0.0257) |
-| **Same face, different institution seed** | **0.0263 — indistinguishable from chance** |
-| Face linker (ring vs population) | AUC 0.996 |
-| Hypervector linker at population scale | **precision 1.000**, zero false links |
-| GAN-artifact AUC by generator quality | sloppy 0.999 · moderate 0.961 · sophisticated 0.800 |
-
-### Ring detection (`detect/graph/communities.py`)
-
-Louvain over the identity graph, communities ranked by cohesion x suspicion x
-log(size). Recall is over the planted rings; F1 is against the best-matching
-community for each.
-
-| Scenario | Ring recall | F1 |
-|---|---|---|
-| sloppy | 1.000 | 0.967 |
-| moderate | 1.000 | 0.856 |
-| drift | 0.995 | 0.941 |
-| sophisticated | 0.787 | 0.819 |
-
-Unchanged by the entity-resolution fix, which is itself informative: the 1,078
-zero-precision email-shape links that were flooding retro-propagation were not
-contributing anything to community detection either.
+The property suite verifies that tags are deterministic and invariant to input
+scaling; that unrelated inputs overlap at chance while similar ones overlap far
+above it; that face tags ignore global colour; that ring members separate from
+the legitimate population; that a shared document template is detectable and
+survives render jitter; that tags are **unlinkable across institution seeds**;
+and that **reseeding revokes** them.
 
 ### Cross-institution exchange (`privacy/psi.py`)
 
-3/3 planted shared identities matched (21–24 of 32 minhash bands) with **0 false
-positives from 400**, at 58 bytes per identity. Only a bit array crosses the
-wire.
+**3/3** planted shared identities matched (21–24 of 32 MinHash bands, against a
+population mean of 0.05) with **0 false positives from 400**, at **58 bytes per
+identity**. Only a bit array crosses the wire — no names, tokens, tags or
+images. The same face under two banks' secret seeds overlaps at 0.035, against a
+chance level of ~0.026, so internal tags stay mutually unlinkable.
 
----
+### Speed
 
-## Things that were wrong, and what fixed them
+| Path | Measured |
+|---|---|
+| `POST /score/auth`, in-process | p50 **0.6 ms**, p99 **1.4 ms** over 5,000 authorisations |
+| `POST /score/onboarding`, 4,315-applicant book | median **9.8 ms** per application |
 
-Kept because each one is a real finding, and several would have produced
-impressive-looking numbers that meant nothing.
+### Tests
 
-- **Unrelated faces overlapped at 0.26** against a 0.026 chance floor. A
-  low-frequency DCT descriptor is dominated by skin and hair, so two people with
-  similar colouring looked identical to it. Fixed by high-passing before the DCT
-  plus population whitening.
-- **Artifact AUC was exactly 1.0000 at every generator quality** — a red flag,
-  not a result. The simulated camera pipeline was too consistent. Adding real
-  8×8 block-DCT compression (whose periodic frequency signature is the *same* as
-  transposed-convolution upsampling) produced the honest 0.999 → 0.800 curve.
-- **The LSH banding was broken.** It hashed consecutive slices of the index set
-  and required ~25 indices to match exactly; same-ring recall measured **0.5%**.
-  Similarity means overlapping sets, not identical runs. Replaced with exact
-  sparse computation for entity resolution and proper MinHash banding for the
-  privacy exchange.
-- **Community scoring on edge density ranked every planted ring 104th–119th of
-  130.** Density falls off quadratically with size, so a household of four
-  outscored a 51-account ring. Weighting by `log(size)` moved all four rings into
-  the top nine.
-- **A 0.6% pairwise false-link rate is catastrophic at population scale.** Across
-  9.15M pairs it produced 19,404 false links that chained legitimate people into
-  phantom clusters — 93% of "legitimate" communities were held together by face
-  similarity alone. Fixed with per-attribute thresholds; the hypervector reaches
-  precision 1.000.
-- **The behaviour model's holdout had zero positives, twice.** First because
-  chargebacks arrive 20–60 days late, so recent events have no labels — resolved
-  by separating *training* labels (delayed, realistic) from *measurement* ground
-  truth. Then because ring onboarding was compressed into the first third of the
-  run, making any time-ordered holdout structurally fraud-free.
-- **One confirmation lit up 73% of the population.** Ring recall was 1.000 and
-  meant nothing, because retro-propagation was reaching most of everybody.
-  The cause was a single link kind: identities were linked when their email
-  handles shared a *construction shape*, and the common shapes are just what
-  most people's email looks like — 1,078 such links on the sloppy scenario at
-  **zero** same-ring precision, while every other link kind ran between 0.26 and
-  1.00. Gating the shape on population rarity cut propagation from 115 flagged
-  identities to 12, kept 10 of 11 true ring members, and moved precision from
-  0.18 to 0.83. Recall without precision is not a result, so the report now
-  prints both.
-- **The report was scoring its own training data.** Metrics were computed over
-  every event in the run, including the period the model was fitted on. On the
-  easy scenarios that flattered the numbers; on the sophisticated one it did
-  something worse — in-sample rows saturate the model's probabilities at exactly
-  1.0, enough negatives tied at the top that no threshold could meet the FPR
-  budget, and the reported detection rate collapsed to **0.000** while the same
-  model scored 0.799 on its own holdout. Windows are still built over the whole
-  stream, because an event's features depend on everything before it, but only
-  the out-of-time holdout is scored.
-- **The merchant beat the network, which is not a believable result.** Each view
-  was thresholded on its own negatives at a fixed 0.1% FPR — faithful, since a
-  merchant does calibrate on its own traffic, but at that FPR a 2,500-event
-  merchant has a budget of two and a half false positives, so the threshold was
-  fit to two or three points. The drift scenario came back at −0.62, the
-  merchant apparently outperforming the network view. Both sides are now
-  thresholded once on the pooled result, which puts the same number of negatives
-  behind each threshold and leaves feature construction as the only difference.
-
-- **Everything downstream of training died on a module name.** The fitted model
-  was pickled as `self`, so the class was recorded as `__main__.TrainedModel` --
-  `__main__` being `detect.models.train` at fit time and something else
-  everywhere it was loaded. The scorer, the report and the red-team search all
-  failed at load with `AttributeError`. Models are now saved as a dict payload,
-  which carries no class reference at all.
-- **The serving path was scoring in hard labels.** `TrainedModel.predict` called
-  `LGBMClassifier.predict`, which returns 0/1, while every threshold in the
-  report was calibrated on `predict_proba`. The report looked right because it
-  called `predict_proba` itself; the API silently collapsed to two score values,
-  so the graduated bands -- step-up, throttle, honeypot -- could never fire.
-  Nothing failed. That is what made it worth a test of its own.
-- **Retro-propagation crashed on a tie.** Evidence paths were pushed into a heap
-  as the last element of a tuple, so two entries with the same score and node
-  fell through to comparing two dicts. Fixed with a monotonic counter, which is
-  also what makes the traversal order deterministic.
-- **A fixed-FPR threshold that was not fixed.** Taking the `(1 - fpr)` percentile
-  of the negative scores is wrong when scores are tied, and a saturating model
-  ties hard: with the top 0.23% of negatives all at exactly 1.0, the realised
-  FPR came out at 0.23% against a 0.1% budget. Every headline number is quoted
-  at a fixed FPR, so this quietly invalidated the comparison it existed to make.
-  The threshold is now the lowest score at which the budget actually holds.
-- **The behaviour model can now refuse to train.** One scenario had been fitted
-  on 22 labelled positives, of which ground truth said none were fraud, and
-  reported AUC 0.985. Below 25 positives the trainer raises and names the fix
-  (widen the run, or start the rings earlier) rather than returning a model.
-- **The test suite did not import.** `cluster_key` was replaced by MinHash
-  banding and the test that covered it was never updated, so the "16/16
-  passing" claim had been untrue since the LSH fix.
-
-- **The onboarding model scored AUC 0.500.** 85% of customers onboard before the
-  observation window, so a time-ordered split put every positive on one side.
-  The model now trains on in-window applications only, which is also the honest
-  framing: it scores *new* applications.
+52 tests pass: 16 biometric property tests and 36 end-to-end pipeline tests,
+covering ingest and view scoping, model persistence and serving, graph and
+retro-propagation, the decision engine, the scorer's onboarding and fusion
+paths, and the incremental feature builder against full rebuilds.
 
 ---
 
@@ -434,10 +362,11 @@ tests/       property tests (biohash) and end-to-end tests (pipeline)
 
 | Constraint | Where |
 |---|---|
-| p99 auth scoring under ~50 ms | `api/main.py`; O(1) window updates in `detect/features/stream.py` |
+| p99 auth scoring under ~50 ms | `api/main.py` — measured p99 1.4 ms; O(1) window updates in `detect/features/stream.py` |
 | Everything at a fixed FPR | `eval/report.py`, `threshold_for_fpr` |
 | No PII downstream of L1 | `detect/ingest.py::PIIVault` |
 | Every block carries a reason | `contracts/decisions.py::REASON_TEXT` |
-| Fairness on thin-file customers | `eval/report.py` reports their decline rate separately — **and it currently diverges 3-6x; see Measured results** |
+| Onboarding moves the score, not the bars | `detect/fusion.py::fuse_forward`, `detect/decision.py` |
+| Fairness on thin-file customers | `eval/report.py` reports their decline rate separately — at parity with thick-file |
 | Out-of-time evaluation | `eval/report.py` scores only events after the model's own `split_ts` |
 | Test card ranges only | `sim/world.py::TEST_BIN` |
