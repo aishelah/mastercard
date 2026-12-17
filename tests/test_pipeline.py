@@ -807,6 +807,49 @@ def test_incremental_builder_handles_resubmissions():
     assert len(builder.events) == len(events)
 
 
+def test_report_fusion_cohorts_partition_and_zero_onboarding_changes_nothing():
+    """The report's fusion comparison: cohorts are a partition, and no lift is no change."""
+    from datetime import datetime
+
+    from eval.report import forward_fusion_comparison, onboarding_cohorts
+    from detect.models.train import (
+        auth_ground_truth,
+        build_behaviour_dataset,
+        metrics_at_threshold,
+        threshold_for_fpr,
+    )
+
+    ds = dataset()
+    onb = onboarding_model()
+    cohort_of = onboarding_cohorts(ds.onboarding, onb)
+    window_start = datetime.fromisoformat(onb.metrics["window_start"])
+    split_ts = datetime.fromisoformat(onb.metrics["split_ts"])
+    for ev in ds.onboarding:
+        expected = (
+            "unseen_book" if ev.ts < window_start
+            else "trained_on" if ev.ts <= split_ts
+            else "unseen_new"
+        )
+        assert cohort_of[ev.identity_id] == expected
+
+    events = sorted(ds.auth, key=lambda e: e.ts)
+    rows, _, _, _ = build_behaviour_dataset(events, [], cutoffs=[])
+    scores = behaviour_model().predict(rows)
+    y = auth_ground_truth(events, ds.ground_truth)
+    zero = {ev.identity_id: 0.0 for ev in ds.onboarding}
+
+    out = forward_fusion_comparison(
+        events, scores, y, zero, cohort_of, 0.01, threshold_for_fpr, metrics_at_threshold
+    )
+    parts = [c for name, c in out.items() if name != "all"]
+    assert sum(c["events"] for c in parts) == out["all"]["events"] == len(events)
+    assert sum(c["fraud_events"] for c in parts) == out["all"]["fraud_events"]
+    for c in out.values():
+        if "fused" in c:
+            assert c["fused"] == c["behaviour"]
+            assert c["detection_delta"] == 0.0
+
+
 # --------------------------------------------------------------------------
 
 

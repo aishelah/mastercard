@@ -17,6 +17,9 @@ The numbers that differentiate this project are the middle three:
 * **Thin-file fairness check** -- thin-file customers are disproportionately
   young, migrant or low-income and are legitimately thin-file. If their decline
   rate diverges from everyone else's, the model has learned a proxy.
+* **Forward fusion** -- the served score, ``fuse_forward(behaviour,
+  onboarding)``, next to behaviour alone at the same FPR, split by whether the
+  onboarding model trained on the identity's application.
 """
 
 from __future__ import annotations
@@ -50,6 +53,7 @@ class Report:
     view_delta: dict = field(default_factory=dict)
     holdout: dict = field(default_factory=dict)
     onboarding: dict = field(default_factory=dict)
+    forward_fusion: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
 
 
@@ -61,6 +65,106 @@ def _split_ts(model):
     if not raw:
         return None
     return raw if isinstance(raw, datetime) else datetime.fromisoformat(str(raw))
+
+
+def onboarding_scores(onboarding, model) -> dict[str, float]:
+    """Every applicant's onboarding score, computed as the scorer does at startup.
+
+    One builder over the whole book, one batched predict: the population
+    features (shared devices, tag neighbours) only mean something relative to
+    everyone else.
+    """
+    from detect.features.onboarding import OnboardingFeatureBuilder
+
+    if not onboarding:
+        return {}
+    builder = OnboardingFeatureBuilder(onboarding)
+    scores = model.predict([builder.row(ev) for ev in onboarding])
+    return {ev.identity_id: float(s) for ev, s in zip(onboarding, scores)}
+
+
+def onboarding_cohorts(onboarding, onb_model) -> dict[str, str]:
+    """identity_id -> which side of the onboarding model's training it fell.
+
+    ``trained_on``: an in-window application up to the model's split, i.e. a
+    training row -- its score is in-sample and flatters any fusion gain.
+    ``unseen_new``: applied after the split, the honest new-applicant case.
+    ``unseen_book``: applied before the observation window; never a training
+    row, but an older population than the one the model learned on.
+    """
+    from datetime import datetime
+
+    m = onb_model.metrics or {}
+    if not m.get("window_start") or not m.get("split_ts"):
+        return {}
+    window_start = datetime.fromisoformat(str(m["window_start"]))
+    split_ts = datetime.fromisoformat(str(m["split_ts"]))
+    out = {}
+    for ev in onboarding:
+        if ev.ts < window_start:
+            out[ev.identity_id] = "unseen_book"
+        elif ev.ts <= split_ts:
+            out[ev.identity_id] = "trained_on"
+        else:
+            out[ev.identity_id] = "unseen_new"
+    return out
+
+
+def forward_fusion_comparison(
+    events,
+    behaviour_scores,
+    y,
+    onb_scores: dict[str, float],
+    cohort_of: dict[str, str],
+    target_fpr: float,
+    threshold_fn,
+    metrics_fn,
+) -> dict:
+    """Behaviour-only vs ``fuse_forward(behaviour, onboarding)``, per cohort.
+
+    Each score gets its own threshold at ``target_fpr`` within each cohort, so
+    a row reads "what each catches for the same false-decline budget on these
+    accounts". A cohort with fewer legitimate events than ``1 / target_fpr``
+    cannot resolve that FPR at all and is marked rather than trusted.
+    """
+    from detect.fusion import fuse_forward
+
+    behaviour_scores = np.asarray(behaviour_scores, dtype=np.float64)
+    y = np.asarray(y).astype(int)
+    onb = np.array([onb_scores.get(ev.identity_id, 0.0) for ev in events])
+    fused = np.array([fuse_forward(float(b), float(o)) for b, o in zip(behaviour_scores, onb)])
+    cohort = np.array([cohort_of.get(ev.identity_id, "no_onboarding") for ev in events])
+
+    def compare(mask) -> dict:
+        yy = y[mask]
+        legit = int((yy == 0).sum())
+        node = {
+            "events": int(mask.sum()),
+            "fraud_events": int(yy.sum()),
+            "legit_events": legit,
+            "mean_onboarding_score": float(onb[mask].mean()) if mask.any() else None,
+            "resolves_target_fpr": legit >= int(np.ceil(1 / target_fpr)),
+        }
+        if not yy.sum() or not legit:
+            node["note"] = "needs both fraud and legitimate events"
+            return node
+        for name, sc in (("behaviour", behaviour_scores[mask]), ("fused", fused[mask])):
+            m = metrics_fn(yy, sc, threshold_fn(yy, sc, target_fpr))
+            node[name] = {
+                k: m[k]
+                for k in ("detection_rate", "precision", "false_positive_rate", "auc", "tp", "fp")
+            }
+        node["detection_delta"] = (
+            node["fused"]["detection_rate"] - node["behaviour"]["detection_rate"]
+        )
+        return node
+
+    out = {"all": compare(np.ones(len(events), dtype=bool))}
+    for name in ("trained_on", "unseen_new", "unseen_book", "no_onboarding"):
+        mask = cohort == name
+        if mask.any():
+            out[name] = compare(mask)
+    return out
 
 
 def attempts_to_detection(auth, scores, y_true, threshold) -> dict:
@@ -413,6 +517,21 @@ def main() -> None:
         for k in ("auc", "detection_rate", "false_positive_rate", "precision")
     }
 
+    # -- forward fusion: does onboarding help at the same FPR? -------------
+    cohort_of = onboarding_cohorts(ds.onboarding, onb)
+    if not cohort_of:
+        rep.notes.append("onboarding model records no split; fusion cohorts not separated")
+    rep.forward_fusion = forward_fusion_comparison(
+        ordered,
+        scores,
+        y,
+        onboarding_scores(ds.onboarding, onb),
+        cohort_of,
+        target_fpr=args.fpr,
+        threshold_fn=threshold_for_fpr,
+        metrics_fn=metrics_at_threshold,
+    )
+
     # -- merchant view vs network view -------------------------------------
     if not args.skip_views:
         common = dict(
@@ -478,6 +597,25 @@ def main() -> None:
     print(f"  precision                  {rep.precision:.4f}")
     print(f"  realised FPR               {rep.realised_fpr:.5f}")
     print(f"  onboarding AUC             {rep.onboarding.get('auc')}")
+
+    print()
+    print("  forward fusion: behaviour alone vs fuse_forward(behaviour, onboarding)")
+    print(f"    {'cohort':<14}{'events':>9}{'fraud':>7}{'legit':>9}"
+          f"{'behaviour':>11}{'fused':>9}{'delta':>9}")
+    for name, c in rep.forward_fusion.items():
+        head = f"    {name:<14}{c['events']:>9}{c['fraud_events']:>7}{c['legit_events']:>9}"
+        if "fused" not in c:
+            print(f"{head}   {c.get('note', '')}")
+            continue
+        flag = "" if c["resolves_target_fpr"] else "   too few legit events for this FPR"
+        if not flag and c["behaviour"]["detection_rate"] >= 1.0:
+            flag = "   behaviour alone catches all: no room to show a gain"
+        print(
+            f"{head}{c['behaviour']['detection_rate']:>11.4f}{c['fused']['detection_rate']:>9.4f}"
+            f"{c['detection_delta']:>+9.4f}{flag}"
+        )
+    print("    (detection rate at the target FPR, threshold set per cohort and per score;")
+    print("     trained_on is in-sample for the onboarding model and flatters fusion)")
 
     a = rep.attempts_to_detection
     print()
