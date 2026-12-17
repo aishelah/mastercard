@@ -896,6 +896,36 @@ def test_report_fusion_cohorts_partition_and_zero_onboarding_changes_nothing():
             assert c["detection_delta"] == 0.0
 
 
+def test_report_dormant_ring_section_on_known_scores():
+    """Hand-set scores, so the right answer is known: ring 1.0, real customers 0.0."""
+    from eval.report import dormant_ring_onboarding, onboarding_cohorts
+    from detect.models.train import threshold_for_fpr
+
+    ds = dataset()
+    truth = {t.identity_id: t for t in ds.ground_truth}
+    scores = {ev.identity_id: float(bool(truth[ev.identity_id].ring_id)) for ev in ds.onboarding}
+    cohort_of = onboarding_cohorts(ds.onboarding, onboarding_model())
+    transacted = {e.identity_id for e in ds.auth}
+
+    out = dormant_ring_onboarding(
+        ds.onboarding, ds.ground_truth, scores, cohort_of, transacted,
+        target_fpr=0.001, threshold_fn=threshold_for_fpr, model_threshold=2.0,
+    )
+    dormant = [t for t in ds.ground_truth if t.ring_id and t.first_fraud_ts is None]
+    assert dormant, "tiny should contain dormant ring members"
+
+    d, r = out["all"]["dormant_ring"], out["all"]["real"]
+    assert d["n"] == len(dormant) and d["flagged"] == len(dormant)
+    assert d["flagged_at_model_cutoff"] == 0  # a cut-off above everyone flags no one
+    assert d["auc_vs_real"] == 1.0
+    assert d["never_transacted"] == sum(t.identity_id not in transacted for t in dormant)
+    assert r["flagged"] == 0 and r["realised_fpr"] == 0.0
+
+    cohorts = [c for c in ("trained_on", "unseen_new", "unseen_book") if c in out]
+    for group in ("dormant_ring", "acted_ring", "real"):
+        assert sum(out[c][group]["n"] for c in cohorts) == out["all"][group]["n"]
+
+
 # --------------------------------------------------------------------------
 
 

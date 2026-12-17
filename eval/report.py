@@ -20,6 +20,10 @@ The numbers that differentiate this project are the middle three:
 * **Forward fusion** -- the served score, ``fuse_forward(behaviour,
   onboarding)``, next to behaviour alone at the same FPR, split by whether the
   onboarding model trained on the identity's application.
+* **Dormant ring members at onboarding** -- fusion cannot reach an account that
+  has not attacked (its payments, if any, are labelled legitimate), so this
+  asks the onboarding score directly: does it single out ring members before
+  they act, against real customers, at the same FPR?
 """
 
 from __future__ import annotations
@@ -54,6 +58,7 @@ class Report:
     holdout: dict = field(default_factory=dict)
     onboarding: dict = field(default_factory=dict)
     forward_fusion: dict = field(default_factory=dict)
+    dormant_ring: dict = field(default_factory=dict)
     notes: list = field(default_factory=list)
 
 
@@ -164,6 +169,81 @@ def forward_fusion_comparison(
         mask = cohort == name
         if mask.any():
             out[name] = compare(mask)
+    return out
+
+
+def dormant_ring_onboarding(
+    onboarding,
+    truth,
+    onb_scores: dict[str, float],
+    cohort_of: dict[str, str],
+    transacted: set[str],
+    target_fpr: float,
+    threshold_fn,
+    model_threshold: float | None = None,
+) -> dict:
+    """EVAL ONLY: onboarding scores of ring members who have not attacked yet.
+
+    The model's own cut-off is calibrated on "later got a fraud label", which
+    counts every dormant ring member as legitimate -- so it sits above them by
+    construction. Here the cut-off is set on real customers only (not
+    synthetic), at ``target_fpr``, from the simulator's answer key. That is an
+    evaluation choice; nothing here reaches training or serving.
+    """
+    from sklearn.metrics import roc_auc_score
+
+    t_of = {t.identity_id: t for t in truth}
+
+    def group(ident: str) -> str | None:
+        t = t_of.get(ident)
+        if t is None:
+            return None
+        if t.ring_id:
+            return "acted_ring" if t.first_fraud_ts is not None else "dormant_ring"
+        return None if t.is_synthetic else "real"
+
+    ids = [ev.identity_id for ev in onboarding if ev.identity_id in onb_scores]
+    grp = {i: group(i) for i in ids}
+    real = [i for i in ids if grp[i] == "real"]
+    if not real:
+        return {"note": "no real customers to set a cut-off on"}
+    y_real = np.zeros(len(real), dtype=int)
+    threshold = threshold_fn(y_real, np.array([onb_scores[i] for i in real]), target_fpr)
+
+    def summary(members: list[str], real_in_cohort: list[str]) -> dict:
+        sc = np.array([onb_scores[i] for i in members])
+        node = {
+            "n": len(members),
+            "flagged": int((sc >= threshold).sum()),
+            "median_score": float(np.median(sc)) if len(sc) else None,
+        }
+        if model_threshold is not None:
+            node["flagged_at_model_cutoff"] = int((sc >= model_threshold).sum())
+        if members and real_in_cohort and members is not real_in_cohort:
+            neg = [onb_scores[i] for i in real_in_cohort]
+            node["auc_vs_real"] = float(
+                roc_auc_score([1] * len(sc) + [0] * len(neg), [*sc, *neg])
+            )
+        return node
+
+    out: dict = {
+        "cutoff": float(threshold),
+        "cutoff_set_on_real_customers": len(real),
+        "resolves_target_fpr": len(real) >= int(np.ceil(1 / target_fpr)),
+        "model_cutoff": model_threshold,
+    }
+    for cohort in ("all", "trained_on", "unseen_new", "unseen_book"):
+        in_c = [i for i in ids if cohort == "all" or cohort_of.get(i) == cohort]
+        real_c = [i for i in in_c if grp[i] == "real"]
+        dormant = [i for i in in_c if grp[i] == "dormant_ring"]
+        acted = [i for i in in_c if grp[i] == "acted_ring"]
+        if not (real_c or dormant or acted):
+            continue
+        r = summary(real_c, real_c)
+        r["realised_fpr"] = r["flagged"] / max(1, r["n"])
+        d = summary(dormant, real_c)
+        d["never_transacted"] = sum(i not in transacted for i in dormant)
+        out[cohort] = {"dormant_ring": d, "acted_ring": summary(acted, real_c), "real": r}
     return out
 
 
@@ -532,6 +612,18 @@ def main() -> None:
         metrics_fn=metrics_at_threshold,
     )
 
+    # -- dormant ring members, seen from onboarding -------------------------
+    rep.dormant_ring = dormant_ring_onboarding(
+        ds.onboarding,
+        ds.ground_truth,
+        onboarding_scores(ds.onboarding, onb),
+        cohort_of,
+        transacted={e.identity_id for e in ds.auth},
+        target_fpr=args.fpr,
+        threshold_fn=threshold_for_fpr,
+        model_threshold=getattr(onb, "threshold_at_target_fpr", None),
+    )
+
     # -- merchant view vs network view -------------------------------------
     if not args.skip_views:
         common = dict(
@@ -616,6 +708,38 @@ def main() -> None:
         )
     print("    (detection rate at the target FPR, threshold set per cohort and per score;")
     print("     trained_on is in-sample for the onboarding model and flatters fusion)")
+
+    dr = rep.dormant_ring
+    print()
+    print("  dormant ring members at onboarding  (ring members who have not attacked yet)")
+    if "cutoff" not in dr:
+        print(f"    {dr.get('note', 'not computed')}")
+    else:
+        warn = "" if dr["resolves_target_fpr"] else "  (too few real customers for this FPR)"
+        model_cut = dr["model_cutoff"]
+        model_txt = f"{model_cut:.3f}" if model_cut is not None else "n/a"
+        print(f"    cut-off {dr['cutoff']:.3f}, set on {dr['cutoff_set_on_real_customers']} real "
+              f"customers at the target FPR{warn}; model's own cut-off {model_txt}")
+        print(f"    {'cohort':<12}{'group':<14}{'n':>6}{'flagged':>9}{'@model':>8}"
+              f"{'median':>9}{'AUC':>8}")
+        for cohort in ("all", "trained_on", "unseen_new", "unseen_book"):
+            if cohort not in dr:
+                continue
+            for name in ("dormant_ring", "acted_ring", "real"):
+                g = dr[cohort][name]
+                if not g["n"]:
+                    continue
+                auc = f"{g['auc_vs_real']:.3f}" if "auc_vs_real" in g else ""
+                med = f"{g['median_score']:.3f}"
+                at_model = g.get("flagged_at_model_cutoff", "")
+                extra = ""
+                if name == "real":
+                    extra = f"   FPR {g['realised_fpr']:.4f}"
+                elif name == "dormant_ring":
+                    extra = f"   never paid {g['never_transacted']}"
+                print(f"    {cohort:<12}{name:<14}{g['n']:>6}{g['flagged']:>9}{at_model:>8}"
+                      f"{med:>9}{auc:>8}{extra}")
+        print("    (answer key used for evaluation only; trained_on is in-sample for the model)")
 
     a = rep.attempts_to_detection
     print()
