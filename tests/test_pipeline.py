@@ -313,7 +313,6 @@ def test_bands_are_monotonic_and_every_action_is_reachable():
             event_id=f"ev_{score:.2f}",
             score=float(score),
             features={},
-            onboarding_score=0.0,
         )
         assert resp.score >= previous - 1e-9
         previous = resp.score
@@ -346,7 +345,6 @@ def test_blocks_always_carry_a_reason():
         event_id="ev_block",
         score=0.99,
         features=features,
-        onboarding_score=0.9,
     )
     assert resp.band in (Band.HIGH, Band.CONFIRMED, Band.ELEVATED)
     assert resp.reason_codes, "an intervention was returned with no reason codes"
@@ -473,7 +471,6 @@ def test_scorer_serves_a_decision_for_a_real_event():
             event_id=ev.event_id,
             score=score,
             features=features,
-            onboarding_score=0.0,
         )
         store.update(ev)
         scores.append(resp.score)
@@ -586,11 +583,12 @@ def test_startup_without_onboarding_model_leaves_scores_empty():
 def test_auth_scoring_is_lifted_by_onboarding_and_bands_are_unchanged():
     """Fused >= behaviour-only, and onboarding never moves the band thresholds."""
     import api.main as api
+    from detect.decision import RuleConfig
     from detect.features.stream import StreamFeatureStore
 
     svc = loaded_service()
     shadow = StreamFeatureStore()
-    base = svc.engine.effective_thresholds(0.0)
+    base = RuleConfig.load().thresholds
 
     lifted = 0
     with serving(svc):
@@ -601,7 +599,6 @@ def test_auth_scoring_is_lifted_by_onboarding_and_bands_are_unchanged():
 
             onb = svc.onboarding_score.get(ev.identity_id, 0.0)
             assert resp.score >= behaviour_only - 1e-12
-            assert svc.engine.effective_thresholds(onb) == base
             assert resp.band == base.band(resp.score)
             if onb > 0 and resp.score > behaviour_only:
                 lifted += 1
@@ -719,29 +716,78 @@ def test_reposting_an_identity_replaces_its_application():
     assert svc.onboarding_book[ids.index(app.identity_id)].event_id == "ev_test_onb_3b"
 
 
-def test_onboarding_decision_uses_the_untightened_rules_thresholds():
-    """The score is the onboarding evidence; it must not also tighten its own bands."""
+def test_onboarding_decision_uses_the_rules_thresholds():
+    """Onboarding decisions use the same fixed bands as everything else."""
     from detect.decision import RuleConfig
 
     svc = loaded_service(onb=monotone_onboarding_model())
     rules = RuleConfig.load().thresholds
-    seen: list[float] = []
-    real_decide = svc.engine.decide
-
-    def spy(**kwargs):
-        seen.append(kwargs["onboarding_score"])
-        return real_decide(**kwargs)
-
-    svc.engine.decide = spy
     with serving(svc) as api:
         responses = [
             api.score_onboarding(_new_applicant(ev, 100 + i))
             for i, ev in enumerate(dataset().onboarding[:40])
         ]
-
-    assert seen and all(v == 0.0 for v in seen), "onboarding passed into decide() twice"
     for resp in responses:
         assert resp.band == rules.band(resp.score)
+
+
+def test_onboarding_moves_the_score_not_the_bars():
+    """How an account was born acts once, on the score; the bands stay put.
+
+    Thresholds tightened by the same onboarding score as well would count that
+    evidence twice. So: no onboarding input to the decision engine at all, the
+    served score is exactly fuse_forward(behaviour, onboarding), and any band
+    change comes from the score crossing a fixed bar.
+    """
+    import inspect
+
+    from detect.decision import DecisionEngine, RuleConfig
+    from detect.features.stream import StreamFeatureStore
+    from detect.fusion import fuse_forward
+
+    assert "onboarding_score" not in inspect.signature(DecisionEngine.decide).parameters
+
+    rules = RuleConfig.load().thresholds
+    svc = loaded_service()
+    ev = sorted(dataset().auth, key=lambda e: e.ts)[0]
+    b = float(svc.behaviour_model.predict([StreamFeatureStore().features(ev)])[0])
+    assert 0.0 < b < 1.0 / 1.35, "need an uncapped behaviour score to see the lift"
+
+    served = {}
+    with serving(svc) as api:
+        for onb in (0.0, 1.0):
+            svc.store = StreamFeatureStore()  # same window for both calls
+            svc.onboarding_score[ev.identity_id] = onb
+            served[onb] = api.score_auth(ev)
+    assert served[0.0].score == b
+    assert served[1.0].score == fuse_forward(b, 1.0) > b
+    for resp in served.values():
+        assert resp.band == rules.band(resp.score)
+
+    # A band change caused by the score alone: 0.25 is under the medium bar;
+    # lifted by onboarding to 0.3375 it is over it, and the bar has not moved.
+    engine = DecisionEngine()
+    assert rules.medium == 0.30
+    low = engine.decide(event_id="ev_low", score=0.25)
+    lifted = engine.decide(event_id="ev_lifted", score=fuse_forward(0.25, 1.0))
+    assert low.band is Band.LOW and lifted.band is Band.MEDIUM
+
+
+def test_rules_refuse_the_removed_tightening_knob():
+    """A config that still sets tightening must fail loudly, not be ignored."""
+    from detect.decision import RuleConfig
+
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "rules.yaml"
+        path.write_text("onboarding_tightening: 0.25\n", encoding="utf-8")
+        try:
+            RuleConfig.load(path)
+        except ValueError as exc:
+            assert "removed" in str(exc)
+        else:
+            raise AssertionError("a non-zero onboarding_tightening was silently accepted")
+        path.write_text("onboarding_tightening: 0\n", encoding="utf-8")
+        RuleConfig.load(path)
 
 
 def _assert_rows_match_a_rebuild(builder) -> None:

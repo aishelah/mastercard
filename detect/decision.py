@@ -17,6 +17,12 @@ here escalate:
 
 Every action emits reason codes, because "computer says no" is not a decision a
 regulator or an analyst can work with.
+
+**Onboarding moves the score, never the bars.** The bands are the fixed
+thresholds in ``rules.yaml`` for every account. How an account was born enters
+once, upstream, through ``detect.fusion.fuse_forward``. Lowering the bars by the
+same onboarding score as well would count that evidence twice, and make a
+decision depend on two knobs that say the same thing.
 """
 
 from __future__ import annotations
@@ -65,9 +71,6 @@ class RuleConfig:
     #: Feature triggers that add a reason code when exceeded. Reason codes are
     #: explanatory, not additive -- the score decides the action, these say why.
     triggers: dict[str, dict] = field(default_factory=dict)
-    #: How much a poor onboarding score tightens behavioural thresholds. This is
-    #: the forward half of the seam.
-    onboarding_tightening: float = 0.25
 
     @classmethod
     def load(cls, path: Path | str = RULES_PATH) -> "RuleConfig":
@@ -75,11 +78,16 @@ class RuleConfig:
         if not path.exists():
             return cls()
         raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if float(raw.get("onboarding_tightening", 0.0)) != 0.0:
+            # Removed: refuse rather than ignore, so nobody believes it applies.
+            raise ValueError(
+                "onboarding_tightening was removed: onboarding acts only through "
+                "fuse_forward on the score, never on the thresholds"
+            )
         t = raw.get("thresholds", {})
         return cls(
             thresholds=Thresholds(**t) if t else Thresholds(),
             triggers=raw.get("triggers", {}),
-            onboarding_tightening=float(raw.get("onboarding_tightening", 0.25)),
         )
 
 
@@ -117,30 +125,12 @@ class DecisionEngine:
     def __init__(self, config: RuleConfig | None = None) -> None:
         self.config = config or RuleConfig.load()
 
-    def effective_thresholds(self, onboarding_score: float) -> Thresholds:
-        """Tighten thresholds for accounts that onboarded badly.
-
-        The forward direction of the fusion: how an account was born changes how
-        much behavioural evidence is needed to act on it. A ten-year customer
-        gets the benefit of the doubt; an account that barely passed KYC three
-        weeks ago does not.
-        """
-        k = 1.0 - self.config.onboarding_tightening * max(0.0, min(1.0, onboarding_score))
-        t = self.config.thresholds
-        return Thresholds(
-            medium=t.medium * k,
-            elevated=t.elevated * k,
-            high=t.high * k,
-            confirmed=t.confirmed * k,
-        )
-
     def decide(
         self,
         *,
         event_id: str,
         score: float,
         features: dict[str, float] | None = None,
-        onboarding_score: float = 0.0,
         ring_id: str | None = None,
         propagated: bool = False,
         evidence_path: list[EvidenceHop] | None = None,
@@ -148,8 +138,9 @@ class DecisionEngine:
         latency_ms: float = 0.0,
     ) -> ScoreResponse:
         features = features or {}
-        thresholds = self.effective_thresholds(onboarding_score)
-        band = thresholds.band(score)
+        # The same bars for every account: onboarding has already acted on
+        # ``score`` through fuse_forward (see the module docstring).
+        band = self.config.thresholds.band(score)
         action = BAND_ACTION[band]
 
         reasons = _triggered_reasons(features, self.config.triggers)

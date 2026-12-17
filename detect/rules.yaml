@@ -11,9 +11,10 @@ thresholds:
   high: 0.75        # honeypot: poison the attacker's results
   confirmed: 0.90   # block + freeze ring + analyst case
 
-# How much a poor onboarding score tightens behavioural thresholds.
-# 0.25 means a maximally-suspicious onboarding lowers every band by 25%.
-onboarding_tightening: 0.0
+# The same bands apply to every account. Onboarding raises the score itself,
+# through detect.fusion.fuse_forward, and never lowers these bars as well:
+# that would count the same evidence twice. (The old onboarding_tightening key
+# is refused if set to anything but 0.)
 
 triggers:
   high_decline_ratio:
