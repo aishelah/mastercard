@@ -270,7 +270,6 @@ def score_auth(event: AuthEvent, view: ViewScope = ViewScope.NETWORK) -> ScoreRe
         event_id=event.event_id,
         score=fused,
         features=features,
-        onboarding_score=onb,
         ring_id=state.ring_of_identity.get(event.identity_id),
         propagated=prop is not None,
         evidence_path=prop.path if prop is not None else [],
@@ -318,10 +317,6 @@ def score_onboarding(event: OnboardingEvent, view: ViewScope = ViewScope.NETWORK
         event_id=event.event_id,
         score=score,
         features={},
-        # The score already IS the onboarding evidence. Passing it again here
-        # would tighten the thresholds that same score is compared against --
-        # counting it twice. Onboarding tightening is for behavioural scores.
-        onboarding_score=0.0,
         ring_id=state.ring_of_identity.get(event.identity_id),
         view=view,
         latency_ms=ms,
