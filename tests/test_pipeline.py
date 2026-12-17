@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+from contextlib import contextmanager
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -502,13 +503,13 @@ def onboarding_model():
     return _cache["onb"]
 
 
-def loaded_service():
+def loaded_service(onb=None):
     """A ``ServiceState`` through the real ``load()``: models unpickled from disk."""
     import api.main as api
 
     with tempfile.TemporaryDirectory() as tmp:
         behaviour_model().save(Path(tmp))
-        onboarding_model().save(Path(tmp))
+        (onb or onboarding_model()).save(Path(tmp))
         saved_dir = api.MODEL_DIR
         api.MODEL_DIR = Path(tmp)
         try:
@@ -518,6 +519,19 @@ def loaded_service():
         finally:
             api.MODEL_DIR = saved_dir
     return svc
+
+
+@contextmanager
+def serving(svc):
+    """Point the endpoints at ``svc``; they read the module-global ``state``."""
+    import api.main as api
+
+    saved = api.state
+    api.state = svc
+    try:
+        yield api
+    finally:
+        api.state = saved
 
 
 def test_startup_scores_every_onboarding_identity():
@@ -578,10 +592,8 @@ def test_auth_scoring_is_lifted_by_onboarding_and_bands_are_unchanged():
     shadow = StreamFeatureStore()
     base = svc.engine.effective_thresholds(0.0)
 
-    saved_state = api.state
-    api.state = svc
     lifted = 0
-    try:
+    with serving(svc):
         for ev in sorted(dataset().auth, key=lambda e: e.ts)[:400]:
             behaviour_only = float(svc.behaviour_model.predict([shadow.features(ev)])[0])
             shadow.update(ev)
@@ -593,10 +605,249 @@ def test_auth_scoring_is_lifted_by_onboarding_and_bands_are_unchanged():
             assert resp.band == base.band(resp.score)
             if onb > 0 and resp.score > behaviour_only:
                 lifted += 1
-    finally:
-        api.state = saved_state
 
     assert lifted, "onboarding lifted no auth score at all -- the lookup is still empty"
+
+
+POPULATION_FEATURE_PREFIXES = ("shared_", "near_dup_", "dob_name_", "phone_name_")
+
+
+def monotone_onboarding_model():
+    """An onboarding model that provably rewards shared infrastructure.
+
+    The real model trained on tiny has no splits (too few labelled rows) and
+    scores everyone the same, so it cannot show the endpoint's population
+    features reaching the score. This one is fitted on ground-truth ring
+    membership with LightGBM monotone constraints: more sharing can never
+    lower the score. Test-only; it says nothing about production quality.
+    """
+    if "onb_mono" not in _cache:
+        from lightgbm import LGBMClassifier
+
+        from detect.features.onboarding import OnboardingFeatureBuilder
+        from detect.models.train import TrainedModel, to_matrix
+
+        ds = dataset()
+        truth = {t.identity_id: t for t in ds.ground_truth}
+        builder = OnboardingFeatureBuilder(ds.onboarding)
+        rows = [builder.row(ev) for ev in ds.onboarding]
+        names = sorted(rows[0])
+        y = np.array(
+            [int(bool(truth[e.identity_id].ring_id)) for e in ds.onboarding]
+        )
+        clf = LGBMClassifier(
+            n_estimators=100,
+            min_child_samples=3,
+            random_state=0,
+            verbose=-1,
+            monotone_constraints=[
+                int(n.startswith(POPULATION_FEATURE_PREFIXES)) for n in names
+            ],
+        )
+        clf.fit(to_matrix(rows, names), y)
+        _cache["onb_mono"] = TrainedModel(
+            name="onboarding", booster=clf, feature_names=names, backend="lightgbm"
+        )
+    return _cache["onb_mono"]
+
+
+def _new_applicant(template, n: int):
+    """A fresh application reusing ``template``'s device, tokens and tags."""
+    return template.model_copy(
+        update={
+            "identity_id": f"idn_test_{n}",
+            "account_id": f"acc_test_{n}",
+            "application_id": f"app_test_{n}",
+            "event_id": f"ev_test_onb_{n}",
+        }
+    )
+
+
+def _ring_member():
+    truth = {t.identity_id: t for t in dataset().ground_truth}
+    return next(e for e in dataset().onboarding if truth[e.identity_id].ring_id)
+
+
+def test_onboarding_endpoint_sees_the_ring_an_applicant_joins():
+    """The bug: a cohort of one made every shared count trivial.
+
+    Two applications reusing a ring member's device and face tag: the second
+    must count the member and the first application, and must score higher
+    than the same application featurised on its own.
+    """
+    from detect.features.onboarding import OnboardingFeatureBuilder
+
+    model = monotone_onboarding_model()
+    svc = loaded_service(onb=model)
+    member = _ring_member()
+    member_device_count = OnboardingFeatureBuilder(svc.onboarding_book).row(member)[
+        "shared_device_id_count"
+    ]
+    first, second = _new_applicant(member, 1), _new_applicant(member, 2)
+
+    with serving(svc) as api:
+        api.score_onboarding(first)
+        resp = api.score_onboarding(second)
+
+    # Nothing was posted after ``second``, so this is the book it was scored on.
+    in_book = OnboardingFeatureBuilder(svc.onboarding_book).row(second)
+    alone = OnboardingFeatureBuilder([second]).row(second)
+    assert alone["shared_device_id_count"] == 1, "alone, an applicant only counts itself"
+    assert in_book["shared_device_id_count"] >= member_device_count + 2
+    assert in_book["near_dup_face_tag_count"] > 0
+
+    score_alone = float(model.predict([alone])[0])
+    assert resp.score > score_alone, "the ring did not reach the onboarding score"
+    # The endpoint updates a cached builder; it must score as a rebuild would.
+    assert resp.score == float(model.predict([in_book])[0])
+    assert svc.onboarding_score[second.identity_id] == resp.score
+
+
+def test_reposting_an_identity_replaces_its_application():
+    svc = loaded_service(onb=monotone_onboarding_model())
+    start = len(svc.onboarding_book)
+    app = _new_applicant(_ring_member(), 3)
+    resubmitted = app.model_copy(update={"event_id": "ev_test_onb_3b"})
+
+    with serving(svc) as api:
+        api.score_onboarding(app)
+        api.score_onboarding(resubmitted)
+
+    assert len(svc.onboarding_book) == start + 1
+    ids = [e.identity_id for e in svc.onboarding_book]
+    assert ids.count(app.identity_id) == 1
+    assert svc.onboarding_book[ids.index(app.identity_id)].event_id == "ev_test_onb_3b"
+
+
+def test_onboarding_decision_uses_the_untightened_rules_thresholds():
+    """The score is the onboarding evidence; it must not also tighten its own bands."""
+    from detect.decision import RuleConfig
+
+    svc = loaded_service(onb=monotone_onboarding_model())
+    rules = RuleConfig.load().thresholds
+    seen: list[float] = []
+    real_decide = svc.engine.decide
+
+    def spy(**kwargs):
+        seen.append(kwargs["onboarding_score"])
+        return real_decide(**kwargs)
+
+    svc.engine.decide = spy
+    with serving(svc) as api:
+        responses = [
+            api.score_onboarding(_new_applicant(ev, 100 + i))
+            for i, ev in enumerate(dataset().onboarding[:40])
+        ]
+
+    assert seen and all(v == 0.0 for v in seen), "onboarding passed into decide() twice"
+    for resp in responses:
+        assert resp.band == rules.band(resp.score)
+
+
+def _assert_rows_match_a_rebuild(builder) -> None:
+    from detect.features.onboarding import OnboardingFeatureBuilder
+
+    full = OnboardingFeatureBuilder(builder.events)
+    differ = [e.identity_id for e in builder.events if builder.row(e) != full.row(e)]
+    assert not differ, f"incremental rows differ from a rebuild for {differ[:5]}"
+
+
+def test_incremental_builder_matches_a_full_rebuild():
+    """``add()`` must give exactly the rows a one-pass build gives.
+
+    Serving updates the builder per application; training builds it in one
+    pass. If the two drift, the model is scored on features it never saw.
+    """
+    from detect.features.onboarding import OnboardingFeatureBuilder
+
+    events = dataset().onboarding
+    half = len(events) // 2
+
+    builder = OnboardingFeatureBuilder(events[:half])
+    for i, ev in enumerate(events[half:]):
+        builder.add(ev)
+        if i % 10 == 0:
+            _assert_rows_match_a_rebuild(builder)
+    _assert_rows_match_a_rebuild(builder)
+
+    from_empty = OnboardingFeatureBuilder([])
+    for ev in events:
+        from_empty.add(ev)
+    _assert_rows_match_a_rebuild(from_empty)
+
+
+def test_incremental_builder_handles_resubmissions():
+    """A resubmission must undo the old application's counts and tag links."""
+    from detect.features.onboarding import OnboardingFeatureBuilder
+
+    events = dataset().onboarding
+    truth = {t.identity_id: t for t in dataset().ground_truth}
+    ring = [e for e in events if truth[e.identity_id].ring_id]
+    legit = [e for e in events if not truth[e.identity_id].ring_id]
+
+    builder = OnboardingFeatureBuilder(events)
+    resubmissions = [
+        # A legitimate applicant reappears on a ring device, face and name.
+        legit[0].model_copy(
+            update={"device_id": ring[0].device_id, "face_tag": ring[0].face_tag,
+                    "name_token": "nm_test_moved"}
+        ),
+        # A ring member reappears with someone else's tags on a new device.
+        ring[1].model_copy(
+            update={"device_id": "dev_test_new", "face_tag": legit[5].face_tag,
+                    "doc_template_tag": legit[5].doc_template_tag,
+                    "identity_hypervector": legit[5].identity_hypervector}
+        ),
+        ring[2],  # unchanged
+        legit[0],  # back to how it started
+    ]
+    for ev in resubmissions:
+        builder.add(ev)
+        _assert_rows_match_a_rebuild(builder)
+    assert len(builder.events) == len(events)
+
+
+def test_report_fusion_cohorts_partition_and_zero_onboarding_changes_nothing():
+    """The report's fusion comparison: cohorts are a partition, and no lift is no change."""
+    from datetime import datetime
+
+    from eval.report import forward_fusion_comparison, onboarding_cohorts
+    from detect.models.train import (
+        auth_ground_truth,
+        build_behaviour_dataset,
+        metrics_at_threshold,
+        threshold_for_fpr,
+    )
+
+    ds = dataset()
+    onb = onboarding_model()
+    cohort_of = onboarding_cohorts(ds.onboarding, onb)
+    window_start = datetime.fromisoformat(onb.metrics["window_start"])
+    split_ts = datetime.fromisoformat(onb.metrics["split_ts"])
+    for ev in ds.onboarding:
+        expected = (
+            "unseen_book" if ev.ts < window_start
+            else "trained_on" if ev.ts <= split_ts
+            else "unseen_new"
+        )
+        assert cohort_of[ev.identity_id] == expected
+
+    events = sorted(ds.auth, key=lambda e: e.ts)
+    rows, _, _, _ = build_behaviour_dataset(events, [], cutoffs=[])
+    scores = behaviour_model().predict(rows)
+    y = auth_ground_truth(events, ds.ground_truth)
+    zero = {ev.identity_id: 0.0 for ev in ds.onboarding}
+
+    out = forward_fusion_comparison(
+        events, scores, y, zero, cohort_of, 0.01, threshold_for_fpr, metrics_at_threshold
+    )
+    parts = [c for name, c in out.items() if name != "all"]
+    assert sum(c["events"] for c in parts) == out["all"]["events"] == len(events)
+    assert sum(c["fraud_events"] for c in parts) == out["all"]["fraud_events"]
+    for c in out.values():
+        if "fused" in c:
+            assert c["fused"] == c["behaviour"]
+            assert c["detection_delta"] == 0.0
 
 
 # --------------------------------------------------------------------------
